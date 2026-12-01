@@ -29,14 +29,14 @@ Iniciar el cliente desde PowerShell con comandos locales habilitados y codificac
 El cliente pedirá la contraseña. **En MySQL 26.10, SOURCE requiere --commands**, porque los comandos locales están desactivados por defecto. La opción y las rutas con espacios se verificaron con el cliente instalado. Dentro de mysql>, ejecutar los SOURCE en orden. **01_ddl.sql elimina y vuelve a crear medicita_ips**, como exige el ejercicio; ejecutar únicamente sobre la base académica. No modifica otras bases de negocio. 08_dcl.sql crea cuentas de práctica locales con prefijo medicita_.
 
 ```sql
-SOURCE D:/Campusland/Proyecto Mysql/sql/01_ddl.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/02_dml.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/03_dql.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/04_funciones.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/05_procedimientos.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/06_triggers.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/07_eventos.sql;
-SOURCE D:/Campusland/Proyecto Mysql/sql/08_dcl.sql;
+SOURCE D:/Campusland/MediCita IPS/01_ddl.sql;
+SOURCE D:/Campusland/MediCita IPS/02_dml.sql;
+SOURCE D:/Campusland/MediCita IPS/03_dql.sql;
+SOURCE D:/Campusland/MediCita IPS/04_funciones.sql;
+SOURCE D:/Campusland/MediCita IPS/05_procedimientos.sql;
+SOURCE D:/Campusland/MediCita IPS/06_triggers.sql;
+SOURCE D:/Campusland/MediCita IPS/07_eventos.sql;
+SOURCE D:/Campusland/MediCita IPS/08_dcl.sql;
 ```
 
 Ajustar la ruta si se traslada el proyecto. Las sentencias fallidas esperadas son capturadas por auxiliares efímeros: se muestra ERROR_ESPERADO_OK y se continúa. Un fallo inesperado se vuelve a lanzar y detiene la validación. El error 1265 usa SQLSTATE 01000; por eso se capturan SQLEXCEPTION y SQLWARNING.
@@ -302,3 +302,112 @@ El diagrama ER debe dibujarse a mano y fotografiarse. El lógico se debe obtener
 Los códigos de servicios se tomaron como referencias académicas de documentación de Minsalud, no como una certificación de vigencia integral del catálogo CUPS en 2026. Tarifas, copagos, nombres y contactos son datos ficticios; los rangos de laboratorio siguen el alcance simplificado de las entrevistas.
 
 La opción --commands está documentada en el [manual del cliente MySQL 26.10](https://dev.mysql.com/doc/refman/26.10/en/mysql-command-options.html).
+
+
+## Programa de crónicos
+
+El módulo permite seguir a pacientes con hipertensión y diabetes que abandonan sus controles o presentan mediciones fuera de meta. Reutiliza pacientes, médicos, atenciones, diagnósticos y teléfonos; añade inscripciones, controles y alertas para enfermería.
+
+### Ejecución y archivos
+
+Se conserva la ubicación de los scripts del repositorio recibido: están en su raíz. Ejecutar 01 a 08 en orden y después **09_examen_cronicos.sql**, completo, como administrador de la base. El 09 contiene las cinco secciones exigidas: DDL, DML, DQL, DQL avanzado y DCL. La fecha de corte es el cierre del **30 de noviembre de 2026**. No depende de la fecha del computador.
+
+En el cliente mysql, después de completar los ocho scripts:
+
+~~~sql
+SOURCE D:/Campusland/MediCita IPS/09_examen_cronicos.sql;
+~~~
+
+En DBeaver abrir el archivo y usar **Ejecutar script SQL** (Alt+X); no ejecutar solo la sentencia donde está el cursor ni una selección incompleta. Los delimitadores pertenecen al procesamiento del script. El instalador necesita privilegios de creación de rutinas, triggers, eventos, roles y usuarios, además de activar event_scheduler para las pruebas. Estas duran unos ocho segundos por las dos ejecuciones del evento.
+
+El mensaje final es **EXAMEN_CRONICOS_OK**, con 10 metas, 14 inscripciones, 31 controles, 36 mediciones y 16 alertas. ERROR_ESPERADO_OK indica una prueba negativa que terminó con el código y la causa correctos. Los auxiliares de prueba se eliminan al finalizar.
+
+El 09 empieza reconstruyendo solamente las cinco tablas del módulo, como pide el examen: volverlo a ejecutar elimina los datos previos de ese módulo. No usarlo como actualización de una instalación con datos reales. La búsqueda activa usa NOT EXISTS para no duplicar diagnósticos secundarios.
+
+### Compatibilidad y excepciones expresas
+
+- **Paciente activo:** RC-02 y el procedimiento exigen este estado, pero el esquema original no lo tenía y la sección DML limita los cambios a tablas existentes. Se autorizó agregar **patients.is_active** desde el 09, con valor inicial TRUE, NOT NULL y CHECK booleano. Es una excepción documentada a esa limitación; no se cambia 01_ddl.sql ni se confunde paciente activo con afiliación vigente. Las pruebas de paciente y médico inactivos restauran sus estados originales.
+- **DML base:** por solicitud expresa se corrigió 02_dml.sql. La prueba 1062 ahora intenta repetir realmente el documento del paciente, en vez del código del catálogo document_types. Antes del COMMIT se verifican las cantidades esperadas y un diagnóstico principal por atención. Se conservó la carga transaccional existente y sus protecciones frente a una base ya cargada. Los otros siete scripts base permanecen intactos.
+- **Diagnóstico confirmado:** en el modelo recibido, estar registrado en encounter_diagnoses de una atención representa la confirmación. No existe una clasificación de sospecha/confirmación. También cuentan los diagnósticos secundarios. Se considera toda la fecha de inscripción, no solo las 00:00.
+- **Historial:** una inscripción egresada impide reinscribir en el mismo programa. Enfermería no recibe DELETE. Un administrador de confianza conserva sus facultades de mantenimiento.
+- **Metas y alertas:** no se persiste una columna fuera_de_meta. La alerta conserva en su detalle el valor y los límites usados cuando se produjo; no reescribe el pasado si el comité cambia metas después.
+- **Gestión:** se exige fecha y nota no vacía al gestionar una alerta, conforme a la entrevista. Las alertas abiertas no contienen datos de gestión.
+- **Controles y atenciones:** el enlace a una atención es opcional y exclusivo; si se usa, corresponde a un control de MEDICINA del mismo paciente. Una atención no se reutiliza para los dos programas.
+- **Fechas:** las consultas y la función excluyen controles realizados después de la fecha de referencia. Los controles programados el día del corte cuentan como debidos en la consulta 3; el evento solo marca incumplidos los de fecha anterior al corte. El atraso exige estrictamente más días que el intervalo.
+- **Bonificación:** se combinan las mediciones de controles de cualquier programa del paciente hipertenso y los signos vitales de consultas. Ante empate exacto de fecha y hora se prioriza CONSULTA y luego el mayor identificador de su fuente. Sin ninguna toma, el paciente no tiene una última presión y se excluye; no se inventa un valor ni un estado.
+
+### Tablas y relaciones
+
+| Tabla nueva | Contenido y referencias |
+| --- | --- |
+| program_goals | Diez metas exactas: cuatro de HIPERTENSION y seis de DIABETES. UNIQUE(program,indicator). Los programas e indicadores son ENUM, sin agregar tablas de catálogo. |
+| program_enrollments | Paciente, programa, médico, fecha de inscripción, intervalo y egreso. FK a patients y doctors. UNIQUE(patient_id,program). |
+| program_controls | Fecha programada, tipo, estado, realización y nota. FK a program_enrollments y FK opcional a encounters. Una atención por control y un control por inscripción y fecha. |
+| control_measurements | Indicador y valor positivo. FK a program_controls; UNIQUE(control_id,indicator). |
+| program_alerts | Tipo, detalle, fecha, estado y gestión. FK a program_enrollments y FK opcional a control_measurements. Una alerta por medición y una SIN_CONTROL abierta por inscripción. |
+
+La relación entre metas e inscripciones se obtiene por programa. Una medición sin meta permitida en ese programa no debe ser rechazada por una FK a program_goals. Los pacientes y atenciones no se duplican.
+
+### Reglas y mecanismos de protección
+
+| Reglas | Mecanismo |
+| --- | --- |
+| RC-01: dos programas | ENUM y validación con mensaje en sp_inscribir_paciente_cronico. |
+| RC-02: paciente activo y diagnóstico previo | Procedimiento: consulta patients.is_active, encounters, appointments, encounter_diagnoses y diagnoses. |
+| RC-03: inscripción única | UNIQUE(patient_id,program), bloqueo de paciente y validación del procedimiento. |
+| RC-04: médico activo e intervalo | FK a doctors; procedimiento para su estado; CHECK del intervalo 30/60/90. |
+| RC-05: egreso consistente | CHECK de estado, fecha y motivo no vacío; fecha no anterior a inscripción. |
+| RC-06: metas únicas y límites | UNIQUE(program,indicator) y CHECK de al menos un límite y máximo mayor al mínimo cuando existen ambos. |
+| RC-07: realización si y solo si REALIZADO | CHECK entre estado y nulabilidad de performed_at. |
+| RC-08: unicidad de atención y día | UNIQUE(encounter_id), UNIQUE(enrollment_id,scheduled_on). Triggers de apoyo verifican el paciente del enlace. |
+| RC-09: indicador único y valor positivo | UNIQUE, CHECK y trg_control_measurements_after_insert. |
+| RC-10: alerta inmediata | trg_control_measurements_after_insert inserta en program_alerts; un fallo revierte también la medición por InnoDB. |
+| RC-11: atrasos e incumplidos | evt_alertar_sin_control_diario y fn_dias_sin_control; NOT EXISTS y columna generada UNIQUE para SIN_CONTROL abierta. |
+| RC-12: tipo, medición y gestión | CHECK de presencia de measurement_id, managed_at y management_note; FK y permisos limitados. |
+
+Además del trigger exigido se agregan dos defensas sobre program_controls: BEFORE INSERT verifica cronología y pertenencia de la atención; BEFORE UPDATE evita que un control con mediciones pierda su realización o cambie de inscripción/atención. Esto impide que el permiso legítimo de actualizar estados deje mediciones en controles no realizados. No se agregan tablas adicionales.
+
+### Función, procedimiento y evento
+
+**fn_dias_sin_control** se declara **NOT DETERMINISTIC READS SQL DATA**: consulta tablas y el mismo par de argumentos puede devolver otro resultado después de registrar un control. Devuelve NULL para una inscripción inexistente o fecha NULL; ignora realizaciones posteriores a la referencia. Si la fecha precede a la inscripción, devuelve la diferencia negativa, sin convertirla artificialmente en cero.
+
+**sp_inscribir_paciente_cronico** valida programa, intervalo, fecha, existencia y actividad del paciente/médico, diagnóstico a la fecha e inscripción previa. Bloquea al paciente para serializar intentos concurrentes. La inscripción y el primer control de enfermería se guardan en una transacción con ROLLBACK y RESIGNAL ante error. Se invoca como operación completa, fuera de otra transacción del llamador.
+
+**evt_alertar_sin_control_diario** conserva el corte fijo dentro del cuerpo. CURRENT_TIMESTAMP solo programa su ejecución de prueba. Se ejecuta a los dos segundos, se espera con SLEEP(4), se comprueba el resultado y se repite. Al final queda DISABLED y se restaura el valor previo del planificador. No envía mensajes ni efectúa llamadas reales.
+
+### Rol de enfermería
+
+Rol: **rol_enfermeria_cronicos**. Usuario de prueba: **enfermera_medicita@localhost**. Contraseña exclusivamente académica: **Cronicos_Practica_2026!**.
+
+Puede leer las cinco tablas, nombres de pacientes y médicos y teléfonos; programar controles; actualizar únicamente estado, realización y nota; insertar mediciones; gestionar únicamente estado, fecha y nota de alertas; ejecutar el procedimiento de inscripción y la función.
+
+No puede leer documento, dirección ni correo; consultar facturas o diagnósticos; cambiar metas; modificar mediciones; insertar inscripciones directamente; reasignar controles; alterar detalles de alertas ni borrar registros. Los permisos se limitan por tabla y columna, sin SELECT ni escritura generales sobre medicita_ips.*. El SQL incluye SHOW GRANTS con el rol, evidencia de conexiones independientes y limpieza opcional comentada.
+
+### Validación realizada
+
+- MySQL Server 26.10.0 real en una instancia temporal separada del servidor habitual; nueve scripts ejecutados completos.
+- 49 tablas base: 44 originales y cinco nuevas; 11 vistas del proyecto base.
+- Las seis consultas devuelven datos. Tras las pruebas: 12, 13, 10, 15, 3 y 12 filas respectivamente. Los conteos de algunas consultas cambian durante las pruebas porque se inscribe P17 y se realiza un control adicional.
+- 19 comprobaciones de permisos y transacción con conexiones independientes. Se obtuvieron los errores reales 1142, 1143, 1370 y los SIGNAL de negocio esperados.
+- Una prueba inyecta un fallo al crear el primer control: verifica que no quede la inscripción y retira el trigger temporal de prueba. Este trigger no forma parte de la instalación final.
+- Cero mediciones en controles no realizados, cero alertas faltantes para mediciones fuera de meta, cero inscripciones sin diagnóstico previo, cero enlaces a atenciones de otro paciente y cero alertas SIN_CONTROL abiertas duplicadas.
+- La segunda ejecución del evento conserva el número de alertas. El evento queda deshabilitado.
+
+Evidencia reproducible: [salida completa del examen](verificacion/09_examen_cronicos.out.txt), [permisos reales](verificacion/permisos_cronicos.txt), [integridad y resultados](verificacion/integridad_cronicos.json) y los seis archivos consulta_cronicos_N.tsv. Las pruebas no usan la base original del usuario.
+
+### Diagramas y capturas
+
+[Modelo completo en PNG](diagramas/00_diagrama_logico.png) · [versión vectorial del modelo](diagramas/00_diagrama_logico.svg) · [detalle del programa](diagramas/01_programa_cronicos.png).
+
+El modelo vectorial se obtiene por ingeniería inversa de INFORMATION_SCHEMA después de ejecutar los nueve scripts. Se conserva el inventario exacto en verificacion/esquema_real.json y la fuente Graphviz DOT. No es un dibujo inferido antes de crear las tablas. La vista detallada muestra las cinco tablas nuevas y su integración clínica.
+
+Capturas reales de DBeaver consultando la instancia de validación:
+
+![Trigger de mediciones y alertas](evidencias/01_trigger.png)
+
+![Evento de atraso, alertas únicas y estado deshabilitado](evidencias/02_evento.png)
+
+### Referencias de implementación
+
+- [MySQL: comportamiento y reversión de triggers](https://dev.mysql.com/doc/refman/8.0/en/trigger-syntax.html).
+- [MySQL: permisos por columnas mediante GRANT](https://dev.mysql.com/doc/refman/8.0/en/grant.html).

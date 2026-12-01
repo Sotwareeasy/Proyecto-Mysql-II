@@ -1,9 +1,99 @@
 -- MediCita IPS | 02 DML
--- MySQL 8.0.16+ / 8.4 LTS. Datos académicos ficticios.
+-- Validado con MySQL Server y Command Line Client 26.10. Datos académicos ficticios.
 -- Datos deterministas entre septiembre y diciembre de 2026; fechas explícitas, columnas declaradas e IDs autogenerados. Carga inicial administrativa previa a triggers; se audita su coherencia al finalizar.
+-- WORKBENCH: ejecutar TODO el archivo en una conexión de administración, sin selección parcial.
+-- Requiere las 44 tablas vacías de 01_ddl.sql y todavía sin triggers ni eventos.
+-- No ejecutar 01_ddl.sql para solucionar un error sin aceptar antes que elimina todos los datos.
+-- La carga se realiza mediante un único CALL: si algo falla, se revierte completa.
+-- No usar INSERT IGNORE ni desactivar FK: ocultarían duplicados o referencias incorrectas.
+-- Importes monetarios sin residuos de coma flotante: 140400.00, no 140400.00000000003.
+-- DECIMAL(12,2) requiere como máximo dos decimales para evitar avisos 1265 de truncamiento.
+-- Ejecutar fuera de otra transacción: CREATE/DROP PROCEDURE hacen COMMIT implícito.
 USE medicita_ips;
 SET SESSION sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION';
 SET SESSION time_zone='-05:00';
+
+-- Auxiliares efímeros de prueba. Se crean ANTES de la transacción de datos;
+-- crearlos dentro de ella provocaría un COMMIT implícito y rompería la atomicidad.
+DROP PROCEDURE IF EXISTS sp_test_expect;
+DROP PROCEDURE IF EXISTS sp_test_assert;
+DROP PROCEDURE IF EXISTS sp_cargar_dml_inicial;
+DELIMITER $$
+CREATE PROCEDURE sp_test_expect(IN p_sql TEXT, IN p_expected INT)
+SQL SECURITY INVOKER
+BEGIN
+ DECLARE v_code INT DEFAULT 0; DECLARE v_message TEXT;
+ SET @test_sql=p_sql;
+ BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION, SQLWARNING BEGIN GET DIAGNOSTICS CONDITION 1 v_code=MYSQL_ERRNO,v_message=MESSAGE_TEXT; END;
+  PREPARE test_statement FROM @test_sql;
+  IF v_code=0 THEN EXECUTE test_statement; DEALLOCATE PREPARE test_statement; END IF;
+ END;
+ IF v_code<>p_expected THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Prueba fallida: no se obtuvo el error esperado'; END IF;
+ SELECT 'ERROR_ESPERADO_OK' AS result,p_expected AS error_code,v_message AS message;
+END$$
+CREATE PROCEDURE sp_test_assert(IN p_ok BOOLEAN,IN p_message VARCHAR(250))
+SQL SECURITY INVOKER
+BEGIN
+ IF p_ok IS NULL OR NOT p_ok THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT=p_message; END IF;
+ SELECT 'PRUEBA_OK' AS result,p_message AS test;
+END$$
+
+-- Este procedimiento es solo el contenedor temporal de la carga, no una sexta
+-- operación de negocio. Un error aborta el CALL aunque Workbench continúe el script.
+-- RESIGNAL conserva el código y detalle originales; ROLLBACK evita cargas parciales.
+CREATE PROCEDURE sp_cargar_dml_inicial()
+SQL SECURITY INVOKER
+BEGIN
+ DECLARE v_warning TEXT;
+ DECLARE EXIT HANDLER FOR SQLEXCEPTION
+ BEGIN
+  ROLLBACK;
+  RESIGNAL;
+ END;
+ -- Una advertencia inesperada también invalida la carga; convertirla en error
+ -- evita que el cliente muestre éxito tras una salida anticipada del procedimiento.
+ DECLARE EXIT HANDLER FOR SQLWARNING
+ BEGIN
+  GET DIAGNOSTICS CONDITION 1 v_warning=MESSAGE_TEXT;
+  ROLLBACK;
+  SET v_warning=LEFT(CONCAT('DML revertido: ',v_warning),128);
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT=v_warning;
+ END;
+ START TRANSACTION;
+ IF (SELECT COUNT(*) FROM information_schema.tables
+     WHERE table_schema=DATABASE() AND table_type='BASE TABLE' AND engine='InnoDB')<>44 THEN
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DML: se requieren las 44 tablas InnoDB de 01_ddl.sql.';
+ END IF;
+ -- Se revisan TODAS las tablas: también se detecta una carga parcial anterior.
+ IF EXISTS(SELECT 1 FROM document_types) OR EXISTS(SELECT 1 FROM patients)
+ OR EXISTS(SELECT 1 FROM patient_phones) OR EXISTS(SELECT 1 FROM emergency_contacts)
+ OR EXISTS(SELECT 1 FROM insurers) OR EXISTS(SELECT 1 FROM plans)
+ OR EXISTS(SELECT 1 FROM patient_affiliations) OR EXISTS(SELECT 1 FROM doctors)
+ OR EXISTS(SELECT 1 FROM specialties) OR EXISTS(SELECT 1 FROM doctor_specialties)
+ OR EXISTS(SELECT 1 FROM branches) OR EXISTS(SELECT 1 FROM consulting_rooms)
+ OR EXISTS(SELECT 1 FROM doctor_branches) OR EXISTS(SELECT 1 FROM doctor_schedules)
+ OR EXISTS(SELECT 1 FROM doctor_absences) OR EXISTS(SELECT 1 FROM appointment_types)
+ OR EXISTS(SELECT 1 FROM cancellation_reasons) OR EXISTS(SELECT 1 FROM users)
+ OR EXISTS(SELECT 1 FROM appointments) OR EXISTS(SELECT 1 FROM appointment_status_history)
+ OR EXISTS(SELECT 1 FROM reminders) OR EXISTS(SELECT 1 FROM satisfaction_surveys)
+ OR EXISTS(SELECT 1 FROM encounters) OR EXISTS(SELECT 1 FROM vital_signs)
+ OR EXISTS(SELECT 1 FROM diagnoses) OR EXISTS(SELECT 1 FROM encounter_diagnoses)
+ OR EXISTS(SELECT 1 FROM services) OR EXISTS(SELECT 1 FROM encounter_services)
+ OR EXISTS(SELECT 1 FROM active_ingredients) OR EXISTS(SELECT 1 FROM medications)
+ OR EXISTS(SELECT 1 FROM medication_active_ingredients) OR EXISTS(SELECT 1 FROM patient_allergies)
+ OR EXISTS(SELECT 1 FROM prescriptions) OR EXISTS(SELECT 1 FROM prescription_items)
+ OR EXISTS(SELECT 1 FROM lab_tests) OR EXISTS(SELECT 1 FROM lab_orders)
+ OR EXISTS(SELECT 1 FROM lab_order_items) OR EXISTS(SELECT 1 FROM lab_results)
+ OR EXISTS(SELECT 1 FROM service_rates) OR EXISTS(SELECT 1 FROM invoices)
+ OR EXISTS(SELECT 1 FROM invoice_items) OR EXISTS(SELECT 1 FROM payment_methods)
+ OR EXISTS(SELECT 1 FROM payments) OR EXISTS(SELECT 1 FROM monthly_production_summary) THEN
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DML no ejecutado: la base ya contiene datos. Esta carga inicial requiere las 44 tablas vacias.';
+ END IF;
+ IF EXISTS(SELECT 1 FROM information_schema.triggers WHERE trigger_schema=DATABASE())
+ OR EXISTS(SELECT 1 FROM information_schema.events WHERE event_schema=DATABASE()) THEN
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DML no ejecutado: cargue 02 antes de instalar los triggers de 06 y los eventos de 07.';
+ END IF;
 
 -- Copagos académicos, no porcentajes legales. Códigos CUPS de referencia documentados en README; tarifas y pacientes ficticios.
 INSERT INTO document_types (code,name) VALUES ('CC','Cédula de ciudadanía');
@@ -761,10 +851,10 @@ SET @li1=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li1,105,'mg/dL',70,100,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a1,4,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a1,'CORREO','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e1,@ins1,@plan1,'2026-09-07 16:00:00',140400.00000000003,5,7020,133380.00000000003,'PARCIAL',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e1,@ins1,@plan1,'2026-09-07 16:00:00',140400.00,5,7020,133380.00,'PARCIAL',NULL,NULL);
 SET @inv1=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv1,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv1,@svc1,1,75600.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv1,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv1,@svc1,1,75600.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv1,@method1,'PACIENTE',3510,'2026-09-07 17:00:00','AB-P-1');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p21,@doc0,@sp0,@room0,@typ0,'2026-09-07 09:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a2=LAST_INSERT_ID();
@@ -813,10 +903,10 @@ SET @li3=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li3,155,'mg/dL',0,150,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a3,3,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a3,'SMS','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e3,@ins1,@plan1,'2026-09-07 16:00:00',151200.00000000003,5,7560,143640.00000000003,'ANULADA','2026-09-07 17:00:00','Error de práctica');
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e3,@ins1,@plan1,'2026-09-07 16:00:00',151200.00,5,7560,143640.00,'ANULADA','2026-09-07 17:00:00','Error de práctica');
 SET @inv3=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv3,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv3,@svc2,1,86400.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv3,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv3,@svc2,1,86400.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p24,@doc1,@sp1,@room1,@typ1,'2026-09-07 09:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a4=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a4,NULL,'PROGRAMADA','2026-09-07 06:00:00',@u_recepcion,NULL);
@@ -863,10 +953,10 @@ SET @li5=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li5,45,'mg/dL',15,40,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a5,5,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a5,'WHATSAPP','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e5,@ins2,@plan2,'2026-09-07 16:00:00',263250.00000000006,10,26325,236925.00000000006,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e5,@ins2,@plan2,'2026-09-07 16:00:00',263250.00,10,26325,236925.00,'PENDIENTE',NULL,NULL);
 SET @inv5=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv5,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv5,@svc3,1,157950.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv5,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv5,@svc3,1,157950.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p27,@doc2,@sp2,@room2,@typ2,'2026-09-07 09:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a6=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a6,NULL,'PROGRAMADA','2026-09-07 06:00:00',@u_recepcion,NULL);
@@ -966,10 +1056,10 @@ SET @li9=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li9,10,'mmol/L',3.5,5,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a9,3,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a9,'SMS','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e9,@ins4,@plan1,'2026-09-07 16:00:00',183600.00000000003,5,9180,174420.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e9,@ins4,@plan1,'2026-09-07 16:00:00',183600.00,5,9180,174420.00,'PENDIENTE',NULL,NULL);
 SET @inv9=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv9,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv9,@svc5,1,118800.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv9,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv9,@svc5,1,118800.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p33,@doc4,@sp4,@room4,@typ4,'2026-09-07 09:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a10=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a10,NULL,'PROGRAMADA','2026-09-07 06:00:00',@u_recepcion,NULL);
@@ -1016,10 +1106,10 @@ SET @li11=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li11,105,'mg/dL',70,100,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a11,5,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a11,'WHATSAPP','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e11,@ins5,@plan2,'2026-09-07 16:00:00',315900.00000000006,10,31590,284310.00000000006,'PARCIAL',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e11,@ins5,@plan2,'2026-09-07 16:00:00',315900.00,10,31590,284310.00,'PARCIAL',NULL,NULL);
 SET @inv11=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv11,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv11,@svc6,1,210600.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv11,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv11,@svc6,1,210600.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv11,@method1,'PACIENTE',15795,'2026-09-07 17:00:00','AB-P-11');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p36,@doc5,@sp5,@room5,@typ5,'2026-09-07 09:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a12=LAST_INSERT_ID();
@@ -1119,10 +1209,10 @@ SET @li15=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li15,45,'mg/dL',15,40,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a15,3,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a15,'SMS','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e15,@ins7,@plan1,'2026-09-07 16:00:00',216000.00000000003,5,10800,205200.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e15,@ins7,@plan1,'2026-09-07 16:00:00',216000.00,5,10800,205200.00,'PENDIENTE',NULL,NULL);
 SET @inv15=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv15,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv15,@svc8,1,151200.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv15,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv15,@svc8,1,151200.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p2,@doc7,@sp7,@room7,@typ7,'2026-09-07 09:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a16=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a16,NULL,'PROGRAMADA','2026-09-07 06:00:00',@u_recepcion,NULL);
@@ -1144,10 +1234,10 @@ SET @li16=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li16,5,'mg/dL',3,7,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a16,4,NULL,'2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a16,'CORREO','FALLIDO','2026-09-06',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e16,@ins2,@plan2,'2026-09-07 16:00:00',351000.00000000006,10,35100,315900.00000000006,'PARCIAL',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e16,@ins2,@plan2,'2026-09-07 16:00:00',351000.00,10,35100,315900.00,'PARCIAL',NULL,NULL);
 SET @inv16=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv16,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv16,@svc8,1,245700.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv16,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv16,@svc8,1,245700.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv16,@method6,'PACIENTE',17550,'2026-09-07 17:00:00','AB-P-16');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p8,@doc8,@sp8,@room8,@typ8,'2026-09-07 08:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 08:00:00');
 SET @a17=LAST_INSERT_ID();
@@ -1170,12 +1260,12 @@ SET @li17=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li17,22,'g/dL',12,17,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a17,5,'Atención de prueba','2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a17,'WHATSAPP','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e17,@ins8,@plan2,'2026-09-07 16:00:00',368550.00000000006,10,36855,331695.00000000006,'PAGADA',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e17,@ins8,@plan2,'2026-09-07 16:00:00',368550.00,10,36855,331695.00,'PAGADA',NULL,NULL);
 SET @inv17=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv17,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv17,@svc9,1,263250.00000000006);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv17,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv17,@svc9,1,263250.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv17,@method7,'PACIENTE',36855,'2026-09-07 17:00:00','AB-P-17');
-INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv17,@method7,'ASEGURADORA',331695.00000000006,'2026-09-07 17:30:00','AB-A-17');
+INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv17,@method7,'ASEGURADORA',331695.00,'2026-09-07 17:30:00','AB-A-17');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p5,@doc8,@sp8,@room8,@typ8,'2026-09-07 09:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 09:00:00');
 SET @a18=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a18,NULL,'PROGRAMADA','2026-09-07 06:00:00',@u_recepcion,NULL);
@@ -1197,10 +1287,10 @@ SET @li18=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li18,140,'mmol/L',135,145,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a18,3,NULL,'2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a18,'SMS','ENVIADO','2026-09-06','2026-09-06 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e18,@ins5,@plan2,'2026-09-07 16:00:00',368550.00000000006,10,36855,331695.00000000006,'ANULADA','2026-09-07 17:00:00','Error de práctica');
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e18,@ins5,@plan2,'2026-09-07 16:00:00',368550.00,10,36855,331695.00,'ANULADA','2026-09-07 17:00:00','Error de práctica');
 SET @inv18=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv18,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv18,@svc9,1,263250.00000000006);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv18,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv18,@svc9,1,263250.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p9,@doc9,@sp9,@room9,@typ9,'2026-09-07 08:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-09-07 08:00:00');
 SET @a19=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a19,NULL,'PROGRAMADA','2026-09-07 06:00:00',@u_recepcion,NULL);
@@ -1247,10 +1337,10 @@ SET @li20=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li20,9.5,'mg/dL',8.5,10.5,'2026-09-07 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a20,5,NULL,'2026-09-07 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a20,'WHATSAPP','FALLIDO','2026-09-06',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e20,@ins8,@plan2,'2026-09-07 16:00:00',228150.00000000003,10,22815,205335.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e20,@ins8,@plan2,'2026-09-07 16:00:00',228150.00,10,22815,205335.00,'PENDIENTE',NULL,NULL);
 SET @inv20=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv20,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv20,@svc1,1,122850.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv20,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv20,@svc1,1,122850.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p0,@doc0,@sp0,@room0,@typ0,'2026-10-05 08:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a21=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a21,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1296,12 +1386,12 @@ SET @li22=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li22,100,'mg/dL',0,200,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a22,4,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a22,'CORREO','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e22,@ins1,@plan1,'2026-10-05 16:00:00',140400.00000000003,5,7020,133380.00000000003,'PAGADA',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e22,@ins1,@plan1,'2026-10-05 16:00:00',140400.00,5,7020,133380.00,'PAGADA',NULL,NULL);
 SET @inv22=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv22,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv22,@svc1,1,75600.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv22,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv22,@svc1,1,75600.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv22,@method2,'PACIENTE',7020,'2026-10-05 17:00:00','AB-P-22');
-INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv22,@method2,'ASEGURADORA',133380.00000000003,'2026-10-05 17:30:00','AB-A-22');
+INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv22,@method2,'ASEGURADORA',133380.00,'2026-10-05 17:30:00','AB-A-22');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p1,@doc1,@sp1,@room1,@typ1,'2026-10-05 08:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a23=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a23,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1323,10 +1413,10 @@ SET @li23=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li23,155,'mg/dL',0,150,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a23,5,'Atención de prueba','2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a23,'WHATSAPP','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e23,@ins1,@plan1,'2026-10-05 16:00:00',151200.00000000003,5,7560,143640.00000000003,'ANULADA','2026-10-05 17:00:00','Error de práctica');
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e23,@ins1,@plan1,'2026-10-05 16:00:00',151200.00,5,7560,143640.00,'ANULADA','2026-10-05 17:00:00','Error de práctica');
 SET @inv23=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv23,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv23,@svc2,1,86400.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv23,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv23,@svc2,1,86400.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p4,@doc1,@sp1,@room1,@typ1,'2026-10-05 09:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 09:00:00');
 SET @a24=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a24,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1348,10 +1438,10 @@ SET @li24=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li24,0.95,'mg/dL',0.6,1.3,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a24,3,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a24,'SMS','FALLIDO','2026-10-04',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e24,@ins4,@plan1,'2026-10-05 16:00:00',151200.00000000003,5,7560,143640.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e24,@ins4,@plan1,'2026-10-05 16:00:00',151200.00,5,7560,143640.00,'PENDIENTE',NULL,NULL);
 SET @inv24=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv24,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv24,@svc2,1,86400.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv24,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv24,@svc2,1,86400.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p2,@doc2,@sp2,@room2,@typ2,'2026-10-05 08:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a25=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a25,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1373,10 +1463,10 @@ SET @li25=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li25,45,'mg/dL',15,40,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a25,4,'Atención de prueba','2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a25,'CORREO','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e25,@ins2,@plan2,'2026-10-05 16:00:00',263250.00000000006,10,26325,236925.00000000006,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e25,@ins2,@plan2,'2026-10-05 16:00:00',263250.00,10,26325,236925.00,'PENDIENTE',NULL,NULL);
 SET @inv25=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv25,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv25,@svc3,1,157950.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv25,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv25,@svc3,1,157950.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p7,@doc2,@sp2,@room2,@typ2,'2026-10-05 09:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 09:00:00');
 SET @a26=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a26,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1398,10 +1488,10 @@ SET @li26=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li26,5,'mg/dL',3,7,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a26,5,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a26,'WHATSAPP','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e26,@ins7,@plan1,'2026-10-05 16:00:00',162000.00000000003,5,8100,153900.00000000003,'PARCIAL',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e26,@ins7,@plan1,'2026-10-05 16:00:00',162000.00,5,8100,153900.00,'PARCIAL',NULL,NULL);
 SET @inv26=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv26,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv26,@svc3,1,97200.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv26,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv26,@svc3,1,97200.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv26,@method6,'PACIENTE',4050,'2026-10-05 17:00:00','AB-P-26');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p3,@doc3,@sp3,@room3,@typ3,'2026-10-05 08:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a27=LAST_INSERT_ID();
@@ -1451,10 +1541,10 @@ SET @li28=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li28,140,'mmol/L',135,145,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a28,4,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a28,'CORREO','FALLIDO','2026-10-04',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e28,@ins0,@plan1,'2026-10-05 16:00:00',172800.00000000003,5,8640,164160.00000000003,'ANULADA','2026-10-05 17:00:00','Error de práctica');
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e28,@ins0,@plan1,'2026-10-05 16:00:00',172800.00,5,8640,164160.00,'ANULADA','2026-10-05 17:00:00','Error de práctica');
 SET @inv28=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv28,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv28,@svc4,1,108000.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv28,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv28,@svc4,1,108000.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p4,@doc4,@sp4,@room4,@typ4,'2026-10-05 08:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a29=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a29,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1476,10 +1566,10 @@ SET @li29=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li29,10,'mmol/L',3.5,5,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a29,5,'Atención de prueba','2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a29,'WHATSAPP','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e29,@ins4,@plan1,'2026-10-05 16:00:00',183600.00000000003,5,9180,174420.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e29,@ins4,@plan1,'2026-10-05 16:00:00',183600.00,5,9180,174420.00,'PENDIENTE',NULL,NULL);
 SET @inv29=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv29,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv29,@svc5,1,118800.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv29,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv29,@svc5,1,118800.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p13,@doc4,@sp4,@room4,@typ4,'2026-10-05 09:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 09:00:00');
 SET @a30=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a30,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1501,10 +1591,10 @@ SET @li30=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li30,9.5,'mg/dL',8.5,10.5,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a30,3,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a30,'SMS','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e30,@ins3,@plan1,'2026-10-05 16:00:00',183600.00000000003,5,9180,174420.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e30,@ins3,@plan1,'2026-10-05 16:00:00',183600.00,5,9180,174420.00,'PENDIENTE',NULL,NULL);
 SET @inv30=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv30,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv30,@svc5,1,118800.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv30,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv30,@svc5,1,118800.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p5,@doc5,@sp5,@room5,@typ5,'2026-10-05 08:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a31=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a31,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1526,10 +1616,10 @@ SET @li31=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li31,105,'mg/dL',70,100,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a31,4,'Atención de prueba','2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a31,'CORREO','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e31,@ins5,@plan2,'2026-10-05 16:00:00',315900.00000000006,10,31590,284310.00000000006,'PARCIAL',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e31,@ins5,@plan2,'2026-10-05 16:00:00',315900.00,10,31590,284310.00,'PARCIAL',NULL,NULL);
 SET @inv31=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv31,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv31,@svc6,1,210600.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv31,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv31,@svc6,1,210600.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv31,@method1,'PACIENTE',15795,'2026-10-05 17:00:00','AB-P-31');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p16,@doc5,@sp5,@room5,@typ5,'2026-10-05 09:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 09:00:00');
 SET @a32=LAST_INSERT_ID();
@@ -1552,12 +1642,12 @@ SET @li32=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li32,100,'mg/dL',0,200,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a32,5,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a32,'WHATSAPP','FALLIDO','2026-10-04',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e32,@ins6,@plan1,'2026-10-05 16:00:00',194400.00000000003,5,9720,184680.00000000003,'PAGADA',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e32,@ins6,@plan1,'2026-10-05 16:00:00',194400.00,5,9720,184680.00,'PAGADA',NULL,NULL);
 SET @inv32=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv32,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv32,@svc6,1,129600.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv32,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv32,@svc6,1,129600.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv32,@method2,'PACIENTE',9720,'2026-10-05 17:00:00','AB-P-32');
-INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv32,@method2,'ASEGURADORA',184680.00000000003,'2026-10-05 17:30:00','AB-A-32');
+INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv32,@method2,'ASEGURADORA',184680.00,'2026-10-05 17:30:00','AB-A-32');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p6,@doc6,@sp6,@room6,@typ6,'2026-10-05 08:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a33=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a33,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1604,10 +1694,10 @@ SET @li34=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li34,0.95,'mg/dL',0.6,1.3,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a34,4,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a34,'CORREO','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e34,@ins9,@plan1,'2026-10-05 16:00:00',205200.00000000003,5,10260,194940.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e34,@ins9,@plan1,'2026-10-05 16:00:00',205200.00,5,10260,194940.00,'PENDIENTE',NULL,NULL);
 SET @inv34=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv34,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv34,@svc7,1,140400.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv34,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv34,@svc7,1,140400.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p7,@doc7,@sp7,@room7,@typ7,'2026-10-05 08:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a35=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a35,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1629,10 +1719,10 @@ SET @li35=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li35,45,'mg/dL',15,40,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a35,5,'Atención de prueba','2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a35,'WHATSAPP','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e35,@ins7,@plan1,'2026-10-05 16:00:00',216000.00000000003,5,10800,205200.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e35,@ins7,@plan1,'2026-10-05 16:00:00',216000.00,5,10800,205200.00,'PENDIENTE',NULL,NULL);
 SET @inv35=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv35,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv35,@svc8,1,151200.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv35,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv35,@svc8,1,151200.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p22,@doc7,@sp7,@room7,@typ7,'2026-10-05 09:00:00',30,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 09:00:00');
 SET @a36=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a36,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1654,10 +1744,10 @@ SET @li36=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li36,5,'mg/dL',3,7,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a36,3,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a36,'SMS','FALLIDO','2026-10-04',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e36,@ins2,@plan1,'2026-10-05 16:00:00',216000.00000000003,5,10800,205200.00000000003,'PARCIAL',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e36,@ins2,@plan1,'2026-10-05 16:00:00',216000.00,5,10800,205200.00,'PARCIAL',NULL,NULL);
 SET @inv36=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv36,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv36,@svc8,1,151200.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv36,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv36,@svc8,1,151200.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv36,@method6,'PACIENTE',5400,'2026-10-05 17:00:00','AB-P-36');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p8,@doc8,@sp8,@room8,@typ8,'2026-10-05 08:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a37=LAST_INSERT_ID();
@@ -1680,12 +1770,12 @@ SET @li37=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li37,22,'g/dL',12,17,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a37,4,'Atención de prueba','2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a37,'CORREO','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e37,@ins8,@plan2,'2026-10-05 16:00:00',368550.00000000006,10,36855,331695.00000000006,'PAGADA',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e37,@ins8,@plan2,'2026-10-05 16:00:00',368550.00,10,36855,331695.00,'PAGADA',NULL,NULL);
 SET @inv37=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv37,@svc0,1,105300.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv37,@svc9,1,263250.00000000006);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv37,@svc0,1,105300.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv37,@svc9,1,263250.00);
 INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv37,@method7,'PACIENTE',36855,'2026-10-05 17:00:00','AB-P-37');
-INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv37,@method7,'ASEGURADORA',331695.00000000006,'2026-10-05 17:30:00','AB-A-37');
+INSERT INTO payments (invoice_id,payment_method_id,payer,amount,paid_at,reference) VALUES (@inv37,@method7,'ASEGURADORA',331695.00,'2026-10-05 17:30:00','AB-A-37');
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p25,@doc8,@sp8,@room8,@typ8,'2026-10-05 09:00:00',40,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 09:00:00');
 SET @a38=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a38,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1707,10 +1797,10 @@ SET @li38=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li38,140,'mmol/L',135,145,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a38,5,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a38,'WHATSAPP','ENVIADO','2026-10-04','2026-10-04 06:00:00',NULL);
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e38,@ins5,@plan1,'2026-10-05 16:00:00',226800.00000000003,5,11340,215460.00000000003,'ANULADA','2026-10-05 17:00:00','Error de práctica');
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e38,@ins5,@plan1,'2026-10-05 16:00:00',226800.00,5,11340,215460.00,'ANULADA','2026-10-05 17:00:00','Error de práctica');
 SET @inv38=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv38,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv38,@svc9,1,162000.00000000003);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv38,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv38,@svc9,1,162000.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p9,@doc9,@sp9,@room9,@typ9,'2026-10-05 08:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-10-05 08:00:00');
 SET @a39=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a39,NULL,'PROGRAMADA','2026-10-05 06:00:00',@u_recepcion,NULL);
@@ -1757,10 +1847,10 @@ SET @li40=LAST_INSERT_ID();
 INSERT INTO lab_results (lab_order_item_id,result_value,unit,reference_min,reference_max,resulted_at) VALUES (@li40,9.5,'mg/dL',8.5,10.5,'2026-10-05 14:00:00');
 INSERT INTO satisfaction_surveys (appointment_id,rating,comment,answered_at) VALUES (@a40,4,NULL,'2026-10-05 15:00:00');
 INSERT INTO reminders (appointment_id,channel,status,scheduled_for,sent_at,error_message) VALUES (@a40,'CORREO','FALLIDO','2026-10-04',NULL,'Fallo simulado');
-INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e40,@ins8,@plan1,'2026-10-05 16:00:00',140400.00000000003,5,7020,133380.00000000003,'PENDIENTE',NULL,NULL);
+INSERT INTO invoices (encounter_id,insurer_id,plan_id,issued_at,total,copay_percent,patient_amount,insurer_amount,status,voided_at,void_reason) VALUES (@e40,@ins8,@plan1,'2026-10-05 16:00:00',140400.00,5,7020,133380.00,'PENDIENTE',NULL,NULL);
 SET @inv40=LAST_INSERT_ID();
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv40,@svc0,1,64800.00000000001);
-INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv40,@svc1,1,75600.00000000001);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv40,@svc0,1,64800.00);
+INSERT INTO invoice_items (invoice_id,service_id,quantity,unit_price) VALUES (@inv40,@svc1,1,75600.00);
 INSERT INTO appointments (patient_id,doctor_id,specialty_id,consulting_room_id,appointment_type_id,starts_at,duration_minutes,status,cancellation_reason_id,changed_by,changed_at) VALUES (@p0,@doc0,@sp0,@room0,@typ0,'2026-11-02 08:00:00',20,'ATENDIDA',NULL,@u_recepcion,'2026-11-02 08:00:00');
 SET @a41=LAST_INSERT_ID();
 INSERT INTO appointment_status_history (appointment_id,previous_status,new_status,changed_at,changed_by,cancellation_reason_id) VALUES (@a41,NULL,'PROGRAMADA','2026-11-02 06:00:00',@u_recepcion,NULL);
@@ -4035,33 +4125,8 @@ SET @delete_phone=LAST_INSERT_ID();
 SELECT * FROM patient_phones WHERE id=@delete_phone;
 DELETE FROM patient_phones WHERE id=@delete_phone;
 
--- Auxiliares de prueba efímeros: no son objetos funcionales del sistema.
-DROP PROCEDURE IF EXISTS sp_test_expect;
-DROP PROCEDURE IF EXISTS sp_test_assert;
-DELIMITER $$
-CREATE PROCEDURE sp_test_expect(IN p_sql TEXT, IN p_expected INT)
-SQL SECURITY INVOKER
-BEGIN
- DECLARE v_code INT DEFAULT 0; DECLARE v_message TEXT;
- SET @test_sql=p_sql;
- BEGIN
-  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION, SQLWARNING BEGIN GET DIAGNOSTICS CONDITION 1 v_code=MYSQL_ERRNO,v_message=MESSAGE_TEXT; END;
-  PREPARE test_statement FROM @test_sql;
-  IF v_code=0 THEN EXECUTE test_statement; DEALLOCATE PREPARE test_statement; END IF;
- END;
- IF v_code<>p_expected THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Prueba fallida: no se obtuvo el error esperado'; END IF;
- SELECT 'ERROR_ESPERADO_OK' AS result,p_expected AS error_code,v_message AS message;
-END$$
-CREATE PROCEDURE sp_test_assert(IN p_ok BOOLEAN,IN p_message VARCHAR(250))
-SQL SECURITY INVOKER
-BEGIN
- IF p_ok IS NULL OR NOT p_ok THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT=p_message; END IF;
- SELECT 'PRUEBA_OK' AS result,p_message AS test;
-END$$
-DELIMITER ;
-
 -- ⚠️ ESPERADO: ERROR 1062 UNIQUE documento repetido
-CALL sp_test_expect('INSERT INTO document_types(code,name) VALUES(''CC'',''Duplicado'')',1062);
+CALL sp_test_expect('INSERT INTO patients(document_type_id,document_number,first_name,last_name,birth_date,sex,address,city) SELECT document_type_id,document_number,first_name,last_name,birth_date,sex,address,city FROM patients ORDER BY id LIMIT 1',1062);
 -- ⚠️ ESPERADO: ERROR 1452 FK paciente inexistente
 CALL sp_test_expect('INSERT INTO patient_phones(patient_id,phone_number,is_primary) VALUES(-1,''999'',0)',1452);
 -- ⚠️ ESPERADO: ERROR 3819 CHECK calificación fuera de rango
@@ -4070,5 +4135,24 @@ CALL sp_test_expect('INSERT INTO satisfaction_surveys(appointment_id,rating,answ
 CALL sp_test_expect('INSERT INTO patients(document_type_id,document_number,first_name,last_name,birth_date,sex,address,city) SELECT id,''ERROR_ENUM'',''Prueba'',''Prueba'',''2000-01-01'',''INVALIDO'',''Prueba'',''Prueba'' FROM document_types WHERE code=''CC''',1265);
 CALL sp_test_assert((SELECT COUNT(*)=44 FROM information_schema.tables WHERE table_schema='medicita_ips' AND table_type='BASE TABLE'),'Existen exactamente 44 tablas');
 
+ -- Validar cantidades reales antes de confirmar: una carga incompleta no puede informar exito.
+ CALL sp_test_assert((SELECT COUNT(*)=40 FROM patients),'DML: 40 pacientes');
+ CALL sp_test_assert((SELECT COUNT(*)=177 FROM appointments),'DML: 177 citas');
+ CALL sp_test_assert((SELECT COUNT(*)=120 FROM encounters),'DML: 120 atenciones');
+ CALL sp_test_assert((SELECT COUNT(*)=120 FROM invoices),'DML: 120 facturas');
+ CALL sp_test_assert(NOT EXISTS(SELECT 1 FROM encounters e LEFT JOIN encounter_diagnoses d ON d.encounter_id=e.id AND d.is_primary GROUP BY e.id HAVING COUNT(d.id)<>1),'DML: exactamente un diagnostico principal por atencion');
+ COMMIT;
+ SELECT 'CARGA_DML_OK' AS resultado,
+  (SELECT COUNT(*) FROM patients) AS pacientes,
+  (SELECT COUNT(*) FROM appointments) AS citas,
+  (SELECT COUNT(*) FROM encounters) AS atenciones,
+  (SELECT COUNT(*) FROM invoices) AS facturas;
+END$$
+DELIMITER ;
+
+CALL sp_cargar_dml_inicial();
+-- ERROR_ESPERADO_OK significa que una restricción fue comprobada correctamente.
+-- La carga solo termina bien si aparece CARGA_DML_OK: 40 / 177 / 120 / 120.
+DROP PROCEDURE IF EXISTS sp_cargar_dml_inicial;
 DROP PROCEDURE IF EXISTS sp_test_expect;
 DROP PROCEDURE IF EXISTS sp_test_assert;
